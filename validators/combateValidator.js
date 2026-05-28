@@ -1,4 +1,4 @@
-module.expors = {
+module.exports = {
     validarInicio(req, res, next) {
         const { partida_id, snapshot_estadisticas, enemigos } = req.body;
 

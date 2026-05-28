@@ -44,7 +44,7 @@ app.post('/signup', async (req, res) => {
   const { username, email, password, birthdate, idioma, zona_horaria, discapacidades } = req.body;
 
   try {
-
+    // 1. Validar y normalizar fecha de nacimiento
     const formatos = ["DD/MM/YYYY", "YYYY-MM-DD", "MM/DD/YYYY"];
     const fecha = moment(birthdate, formatos, true);
     if (!fecha.isValid()) {
@@ -52,39 +52,60 @@ app.post('/signup', async (req, res) => {
     }
     const fechaSQL = fecha.format("YYYY-MM-DD");
 
-    const [exist] = await pool.query("SELECT 1 FROM usuario WHERE email = ? OR nombre_usuario = ?", [email, username]);
-    if (exist.length > 0) return res.status(409).send({ error: "Usuario/correo ya en uso" });
+    // 2. Comprobar si usuario o email ya existen
+    const [exist] = await pool.query(
+      "SELECT 1 FROM usuario WHERE email = ? OR nombre_usuario = ?",
+      [email, username]
+    );
+    if (exist.length > 0) {
+      return res.status(409).send({ error: "Usuario/correo ya en uso" });
+    }
 
+    // 3. Generar id_usuario y hash de contraseña
     const idUsuario = await generarIdUsuario(zona_horaria, pool);
     const hash = await bcrypt.hash(password, 10);
 
+    // 4. Insertar usuario SIN credencial ni configuración aún
     await pool.query(
-        "INSERT INTO usuario (id_usuario, nombre_usuario, email, fecha_registro, id_credencial, id_configuracion_sistema) VALUES (?, ?, ?, NOW(), NULL, NULL)",
-        [idUsuario, username, email]
+      `INSERT INTO usuario 
+        (id_usuario, nombre_usuario, email, fecha_nacimiento, fecha_registro, aceptacion_terminos, id_credencial, id_configuracion_sistema) 
+       VALUES (?, ?, ?, ?, NOW(), ?, NULL, NULL)`,
+      [
+        idUsuario,
+        username,
+        email,
+        fechaSQL,
+        1 // aceptacion_terminos: de momento lo ponemos a 1; si tienes el dato en el body, úsalo aquí
+      ]
     );
 
+    // 5. Insertar credencial (sin id_usuario, porque tu tabla no lo tiene)
     const [credResult] = await pool.query(
-        "INSERT INTO credencial (hash_password, token_recuperacion, ultimo_login, id_usuario) VALUES (?, NULL, NULL, ?)",
-        [hash, idUsuario]
+      "INSERT INTO credencial (hash_password, token_recuperacion, ultimo_login) VALUES (?, NULL, NULL)",
+      [hash]
     );
     const idCredencial = credResult.insertId;
 
+    // 6. Insertar configuración de sistema (sin id_usuario, porque la relación se guarda en usuario)
     const [confResult] = await pool.query(
-        "INSERT INTO configuracion_sistema (controles_json, graficos, idioma, id_usuario) VALUES (?, ?, ?, ?)",
-        [JSON.stringify({}), "medio", idioma || "es", idUsuario]
+      "INSERT INTO configuracion_sistema (controles_json, graficos, idioma) VALUES (?, ?, ?)",
+      [JSON.stringify({}), "medio", idioma || "es"]
     );
     const idConfig = confResult.insertId;
 
+
+    // 7. Actualizar usuario con las FK correctas
     await pool.query(
-        "UPDATE usuario SET id_credencial = ?, id_configuracion_sistema = ? WHERE id_usuario = ?",
-        [idCredencial, idConfig, idUsuario]
+      "UPDATE usuario SET id_credencial = ?, id_configuracion_sistema = ? WHERE id_usuario = ?",
+      [idCredencial, idConfig, idUsuario]
     );
 
+
     res.status(200).send({
-        message: "Usuario creado correctamente",
-        id_usuario: idUsuario,
-        id_credencial: idCredencial,
-        id_configuracion_sistema: idConfig
+      message: "Usuario creado correctamente",
+      id_usuario: idUsuario,
+      id_credencial: idCredencial,
+      id_configuracion_sistema: idConfig
     });
   } catch (err) {
     console.error(err);
@@ -92,44 +113,59 @@ app.post('/signup', async (req, res) => {
   }
 });
 
-
 app.post('/login', async (req, res) => {
-    const { identifier, password } = req.body;
-    if(!identifier || !password){
-        return res.status(400).send({ error: "Usuario/email y contraseña son obligatorios"});
+  const { identifier, password } = req.body;
+
+  if (!identifier || !password) {
+    return res.status(400).send({ error: "Usuario/email y contraseña son obligatorios" });
+  }
+
+  try {
+    const [rows] = await pool.query(
+      `SELECT 
+          u.id_usuario,
+          u.nombre_usuario,
+          u.email,
+          u.id_credencial,
+          c.hash_password
+       FROM usuario u
+       JOIN credencial c ON u.id_credencial = c.id_credencial
+       WHERE u.email = ? OR u.nombre_usuario = ?`,
+      [identifier, identifier]
+    );
+
+    if (rows.length === 0) {
+      return res.status(401).send({ error: "Credenciales incorrectas" });
     }
 
-    try{
-        const [rows] = await pool.query(
-            "SELECT u.id_usuario, u.nombre_usuario, u.email, c.hash_password FROM usuario u JOIN credencial c ON c.id_usuario = u.id_usuario WHERE u.email = ? OR u.nombre_usuario = ?",
-            [identifier, identifier]
-        );
-        if (rows.length === 0) return res.status(401).send({ error: "Credenciales incorrectas" });
+    const usuario = rows[0];
 
-        const usuario = rows[0];
-        const match = await bcrypt.compare (password, usuario.hash_password);
-        if (!match) return res.status(401).send({ error: "Credenciales incorrectas" });
-        
-        await pool.query("UPDATE credencial SET ultimo_login = NOW() WHERE id_usuario = ?", [usuario.id_usuario]);
-
-        const token = jwt.sign(
-            { id_usuario: usuario.id_usuario, email: usuario.email, nombre_usuario: usuario.nombre_usuario },
-            JWT_SECRET,
-            { expiresIn: JWT_EXPIRES }
-        );
-        res.status(200).send({ token });
-    }catch(err){
-        console.error(err);
-        res.status(400).send({ error: "Error en validación" });
+    const match = await bcrypt.compare(password, usuario.hash_password);
+    if (!match) {
+      return res.status(401).send({ error: "Credenciales incorrectas" });
     }
-});
 
-const transporter = nodemailer.createTransport({
-    service: 'gmail',
-    auth: {
-        user: "tartessosacademyofficial@gmail.com",
-        pass:"ofxd dkln dbql ltxx"
-    }
+    // Actualizar ultimo_login en credencial usando id_credencial
+    await pool.query(
+      "UPDATE credencial SET ultimo_login = NOW() WHERE id_credencial = ?",
+      [usuario.id_credencial]
+    );
+
+    const token = jwt.sign(
+      {
+        id_usuario: usuario.id_usuario,
+        email: usuario.email,
+        nombre_usuario: usuario.nombre_usuario
+      },
+      JWT_SECRET,
+      { expiresIn: JWT_EXPIRES }
+    );
+
+    res.status(200).send({ token });
+  } catch (err) {
+    console.error(err);
+    res.status(400).send({ error: "Error en validación" });
+  }
 });
 
 app.post('/forgot-password', async (req, res) => {
@@ -309,25 +345,32 @@ app.put('/perfil/:id_partida', auth, async (req, res) => {
 app.post('/partidas', auth, async (req, res) => {
   const { estado, nivel_aventura, nivel_mundo, perfil_inicial } = req.body;
   try {
-    const [monRes] = await pool.query("INSERT INTO Monedero (id_usuario) VALUES (NULL)"); // monedero propio de partida
+    
+    const [partRes] = await pool.query(
+      "INSERT INTO Partida (estado, nivel_aventura, nivel_mundo, fecha_inicio, ultimo_guardado, snapshot_url) VALUES (?, ?, ?, NOW(), NOW(), NULL)",
+      [estado, nivel_aventura, nivel_mundo]
+    );
+
+    const id_partida = partRes.insertId;
+
+    const [monRes] = await pool.query("INSERT INTO Monedero (id_partida) VALUES (?)", id_partida); // monedero propio de partida
     const id_monedero = monRes.insertId;
 
-    const [invRes] = await pool.query("INSERT INTO Inventario (id_usuario, cantidad) VALUES (NULL, 0)"); // inventario propio de partida
+    const [invRes] = await pool.query("INSERT INTO Inventario (id_partida, cantidad) VALUES (?, 0)", id_partida); // inventario propio de partida
     const id_inventario = invRes.insertId;
 
-    const [partRes] = await pool.query(
-      "INSERT INTO Partida (estado, nivel_aventura, nivel_mundo, fecha_inicio, ultimo_guardado, snapshot_url, id_monedero, id_inventario) VALUES (?, ?, ?, NOW(), NOW(), NULL, ?, ?)",
-      [estado, nivel_aventura, nivel_mundo, id_monedero, id_inventario]
+    const [partAct] = await pool.query(
+      "UPDATE Partida SET id_monedero = ?, id_inventario = ? WHERE id_partida = ?",
+      [id_monedero, id_inventario, id_partida]
     );
-    const id_partida = partRes.insertId;
 
     const avatar = perfil_inicial?.avatar || "default.png";
     const idioma = perfil_inicial?.idioma || "es";
     const modo = !!perfil_inicial?.modo_accesible;
 
     await pool.query(
-      "INSERT INTO Perfil (avatar, idioma, modo_accesible, id_usuario, id_partida) VALUES (?, ?, ?, ?, ?)",
-      [avatar, idioma, modo, req.user.id_usuario, id_partida]
+      "INSERT INTO Perfil (avatar, idioma, modo_accesible, id_partida) VALUES (?, ?, ?, ?)",
+      [avatar, idioma, modo, id_partida]
     );
 
     res.status(201).send({ message: "Partida creada", id_partida });
@@ -1201,6 +1244,25 @@ app.post('/personajes', auth, async (req, res) => {
   } catch (err) {
     console.error(err);
     res.status(400).send({ error: "Error al crear personaje" });
+  }
+});
+
+app.put('/personajes/:nombre', auth, async (req, res) => {
+  const nombre = req.params.nombre;
+  try {
+    const [own] = await pool.query("SELECT 1 FROM Perfil p JOIN Personaje pe ON p.d_partida = pe.id_partida WHERE pe.nombre = ? AND p.id_usuario = ?",
+      [nombre, req.user.id_usuario]
+    );
+    if (own.length === 0) return res.status(403).send({ error: "No autorizado sobre este personaje" });
+
+    const result = await pool.query(
+      "UPDATE Personaje SET ? WHERE nombre = ?",
+      [req.body, nombre]
+    );
+    res.status(200).send({ message: "Personaje actualizado" });
+  } catch (err) {
+    console.error(err);
+    res.status(400).send({ error: "Error al actualizar personaje" });
   }
 });
 
